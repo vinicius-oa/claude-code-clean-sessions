@@ -64,16 +64,30 @@ Needs Claude Code 2.1.323 or later.
 At the prompt of a terminal session:
 
 ```
-/plugin install clean-sessions --marketplace vinicius-oa/clean-sessions
+/plugin install clean-sessions --marketplace vinicius-oa/claude-code-clean-sessions
 ```
 
 From a shell:
 
 ```
-claude plugin install clean-sessions --marketplace vinicius-oa/clean-sessions
+claude plugin install clean-sessions --marketplace vinicius-oa/claude-code-clean-sessions
 ```
 
-In the desktop app: click + next to the prompt box, then Plugins, Add marketplace with `vinicius-oa/clean-sessions`, then Add plugin.
+In the desktop app: click + next to the prompt box, then Plugins, Add marketplace with `vinicius-oa/claude-code-clean-sessions`, then Add plugin.
+
+## Privacy policy
+
+Clean Sessions collects no data. It has no server, no analytics and no accounts, and it makes no network requests. The author never receives anything from your computer.
+
+- **What it uses:** the session files listed under [What it reads](#what-it-reads), on your computer, only to show the list and do what you select.
+- **What it keeps:** the sessions you move to the trash and their `manifest.json` files, in `clean-sessions-trash` in your Claude Code folder.
+- **For how long:** until you restore them or delete them forever. Uninstalling the plugin does not empty the trash.
+
+If this ever changes, this section and the changelog will say so before the new version is released.
+
+## Support
+
+Report a bug or ask a question in [GitHub issues](https://github.com/vinicius-oa/claude-code-clean-sessions/issues). Issues are public, so do not paste session contents or anything private. To report a security problem, open an issue that asks for a private contact, without the details.
 
 ## Develop
 
