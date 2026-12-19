@@ -1,0 +1,12 @@
+{
+  "name": "clean-sessions-marketplace",
+  "description": "Clean Sessions: pick old Claude Code sessions and move them to a trash you can restore from.",
+  "owner": { "name": "vinicius-oa" },
+  "plugins": [
+    {
+      "name": "clean-sessions",
+      "source": "./",
+      "description": "Pick old Claude Code sessions from a list with checkboxes and move them to a trash you can restore from."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "clean-sessions",
+  "displayName": "Clean Sessions",
+  "version": "0.1.0",
+  "description": "Pick old Claude Code sessions from a list with checkboxes and move them to a trash you can restore from. Open sessions are locked and memory files are never touched.",
+  "author": { "name": "vinicius-oa" },
+  "license": "MIT",
+  "keywords": ["sessions", "history", "cleanup", "resume", "disk-space"],
+  "engines": { "claude-code": ">=2.1.323" },
+  "types": "./types/index.d.ts"
+}
