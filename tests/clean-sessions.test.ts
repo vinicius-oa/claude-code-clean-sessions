@@ -25,13 +25,21 @@ const run = {
 } as const
 type Kit = Parameters<TestBody>[0]
 
+type Ui = Pick<Awaited<ReturnType<Kit['ui']['mount']>>, 'findAll'>
+
+/** A button by its session, trash entry or `do-` key, whichever list it was drawn for. */
+const findKey = async (ui: Ui, key: string) =>
+  (await ui.findAll({ type: 'Button' })).find(one => one.key?.replace(/@\d+$/, '') === key)
+
 const open = async ($: Kit, rows?: number, columns?: number) => {
   await $.command.run(run)
   const ui = await $.ui.mount({ ...pane(rows, columns), surface: 'terminal' })
   const text = async () => (await ui.findAll({ type: 'Text' })).map(one => one.text).join('\n')
   const labels = async () =>
     (await ui.findAll({ type: 'Button' })).map(one => String(one.props.label))
-  return { ui, text, labels, press: (key: string) => ui.press({ key }) }
+  const find = (key: string) => findKey(ui, key)
+  const press = async (key: string) => ui.press({ key: (await find(key))?.key ?? key })
+  return { ui, text, labels, find, press }
 }
 
 describe('the list', () => {
@@ -40,7 +48,7 @@ describe('the list', () => {
     await $.command.run(run)
     for (const surface of ['terminal', 'desktop', 'vscode'] as const) {
       const ui = await $.ui.mount({ ...pane(), surface })
-      expect((await ui.find({ key: id(2) }))?.props.label).toMatch(/Fix the cart/)
+      expect((await findKey(ui, id(2)))?.props.label).toMatch(/Fix the cart/)
       await ui.unmount()
     }
   })
@@ -76,8 +84,8 @@ describe('the list', () => {
     expect(rows[0]).toMatch(/Fix the cart/)
     expect(rows[1]).toMatch(/Add tests/)
     expect(rows[2]).toMatch(/\(empty\)/)
-    expect(await ui.find({ key: CURRENT })).toBeUndefined()
-    expect(await ui.find({ key: id(4) })).toBeUndefined()
+    expect(await findKey(ui, CURRENT)).toBeUndefined()
+    expect(await findKey(ui, id(4))).toBeUndefined()
     expect(await text()).toMatch(/Now\nthis session/)
     expect(await text()).toMatch(/Open elsewhere\nopen/)
   })
@@ -92,7 +100,7 @@ describe('the list', () => {
     )
     engine(on, disk)
     const { ui } = await open($)
-    expect((await ui.find({ key: id(7) }))?.props.label).toMatch(/My name/)
+    expect((await findKey(ui, id(7)))?.props.label).toMatch(/My name/)
   })
 
   test('an app note is never a title, and control characters are dropped', async ($, on) => {
@@ -104,7 +112,7 @@ describe('the list', () => {
     )
     engine(on, disk)
     const { ui } = await open($)
-    expect((await ui.find({ key: id(7) }))?.props.label).toMatch(/^\[ \] real \[31mwords · /)
+    expect((await findKey(ui, id(7)))?.props.label).toMatch(/^\[ \] real \[31mwords · /)
   })
 
   test('pages so that all of it fits, with no row lost', async ($, on) => {
@@ -135,7 +143,7 @@ describe('the list', () => {
     const { ui, press, labels } = await open($)
     await press(id(2))
     await press('do-g')
-    expect((await ui.find({ key: id(6) }))?.props.label).toMatch(/Write a post · blog/)
+    expect((await findKey(ui, id(6)))?.props.label).toMatch(/Write a post · blog/)
     expect((await labels()).some(label => label.startsWith('[x]'))).toBe(false)
   })
 })
@@ -254,6 +262,45 @@ describe('moving to the trash', () => {
   })
 })
 
+describe('the keyboard', () => {
+  const first = async (ui: Ui) =>
+    (await ui.findAll({ type: 'Button' })).find(one => String(one.props.label).startsWith('['))
+
+  test('lands on the first row of every new list, under a key not drawn before', async ($, on) => {
+    const focused = engine(on, usual())
+    const { ui, press } = await open($)
+    const seen = new Set((await ui.findAll({ type: 'Button' })).map(one => one.key))
+    for (const key of ['do-s', 'do-s', 'do-g', 'do-a', 'do-d', 'do-t']) {
+      await press(key)
+      if (key === 'do-a') continue // the same list, with other marks
+      const row = await first(ui)
+      // A key drawn before would put Claude Code's mark where that row used to be.
+      if (row !== undefined) expect(seen.has(row.key)).toBe(false)
+      expect(focused.at(-1)).toBe(row?.key ?? (await findKey(ui, 'do-t'))?.key)
+      for (const one of await ui.findAll({ type: 'Button' })) seen.add(one.key)
+    }
+  })
+
+  test('goes to the trash key when a list has no row to mark', async ($, on) => {
+    const focused = engine(on, usual())
+    const { ui, press } = await open($)
+    await press('do-t')
+    expect(await first(ui)).toBeUndefined()
+    expect(focused.at(-1)).toBe((await findKey(ui, 'do-t'))?.key)
+  })
+
+  test('asks "delete forever?" with the keyboard on no', async ($, on) => {
+    const focused = engine(on, usual())
+    const { press } = await open($)
+    await press(id(2))
+    await press('do-d')
+    await press('do-t')
+    await press('do-a')
+    await press('do-x')
+    expect(focused.at(-1)).toBe('do-n')
+  })
+})
+
 describe('the trash', () => {
   test('restoring puts every file back as it was', async ($, on) => {
     const disk = usual()
@@ -267,7 +314,7 @@ describe('the trash', () => {
     await press('do-r')
     expect(new Map([...disk.files].sort())).toEqual(new Map([...before].sort()))
     await press('do-t')
-    expect((await ui.find({ key: id(2) }))?.props.label).toMatch(/Fix the cart/)
+    expect((await findKey(ui, id(2)))?.props.label).toMatch(/Fix the cart/)
   })
 
   test('never restores over a session that is there', async ($, on) => {
@@ -297,7 +344,7 @@ describe('the trash', () => {
     await press('do-x')
     expect(disk.paths('clean-sessions-trash')).toHaveLength(2)
     await press('do-n')
-    expect(await ui.find({ key: 'do-y' })).toBeUndefined()
+    expect(await findKey(ui, 'do-y')).toBeUndefined()
     await press('do-x')
     await press('do-y')
     expect(disk.paths('clean-sessions-trash')).toEqual([])
@@ -319,7 +366,7 @@ describe('the trash', () => {
       const before = disk.paths()
       const { press, ui, text } = await open($)
       await press('do-t')
-      expect((await ui.find({ key: `5-${id(8)}` }))?.props.label).toMatch(/cannot be restored/)
+      expect((await findKey(ui, `5-${id(8)}`))?.props.label).toMatch(/cannot be restored/)
       await press(`5-${id(8)}`)
       await press('do-r')
       expect(disk.paths()).toEqual(before)

@@ -128,8 +128,9 @@ export const usual = (): Disk => {
   return disk
 }
 
-/** Stands for the engine beneath the plugin. */
-export const engine = (on: On, disk: Disk, hasWindow = true): void => {
+/** Stands for the engine beneath the plugin. Returns the keys it was asked to focus, in order. */
+export const engine = (on: On, disk: Disk, hasWindow = true): string[] => {
+  const focused: string[] = []
   disk.mount(on)
   mock.env(on, { HOME: '/home/me' })
   mock.clock(on, { now: NOW })
@@ -142,5 +143,9 @@ export const engine = (on: On, disk: Disk, hasWindow = true): void => {
   }))
   on('config.list', () => ({ value: [] }))
   on('ui.close', () => ({ value: undefined }))
-  on('ui.focus', () => ({ value: { isFocused: true } }) as never)
+  on('ui.focus', { plugin: '*' }, (_, e) => {
+    if (e.element !== undefined) focused.push(e.element)
+    return {}
+  })
+  return focused
 }

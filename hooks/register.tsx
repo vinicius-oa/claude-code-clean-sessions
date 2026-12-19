@@ -31,6 +31,7 @@ const START: Screen = {
   scope: 'project',
   sort: 'recent',
   first: 0,
+  list: 0,
   sessions: [],
   trash: [],
   marked: [],
@@ -41,7 +42,7 @@ const START: Screen = {
 }
 
 const screen = atom({ plugin: 'clean-sessions', key: 'screen' } as const, START, {
-  shape: 'screen-2',
+  shape: 'screen-3',
 })
 
 /** The key of the element that has the keyboard, so that its row can be lit. */
@@ -97,6 +98,32 @@ async function set(
   }))
 }
 
+/**
+ * The key a row is drawn under. Every new list gives its rows new ones: a focus
+ * asked of a key that is drawn already lands where that row was, not where it will be.
+ */
+const rowKey = (now: Screen, key: string): string => `${key}@${now.list}`
+
+/**
+ * Moves the keyboard to an element, and the light with it. Claude Code keeps its
+ * mark at a place, not on a row, so a list that changed must say where it goes;
+ * and a move made here is not heard by the `ui.focus` hook below.
+ */
+async function land($: Engine, key: string): Promise<void> {
+  const moved = await $.ui.focus({ requestId: PANE, key }).catch(() => ({ deny: 'failed' }))
+  if (moved.deny === undefined) await update($, focus, () => key)
+}
+
+/** To the first row of the page that can be marked, or to the trash key where there is none. */
+async function landOnList($: Engine): Promise<void> {
+  await set($, live => ({ list: live.list + 1 }))
+  const now = await read($, screen)
+  const rows = itemsOf(now)
+  const row =
+    rows.slice(now.first).find(item => item.canMark) ?? rows.filter(item => item.canMark).at(-1)
+  await land($, rowKey(now, row?.key ?? 'do-t'))
+}
+
 /** Reads the disk again and keeps the marks that still stand for a row. */
 async function refresh($: Engine, notice: string): Promise<void> {
   const [sessions, trash] = await Promise.all([readSessions($), readTrash($)])
@@ -149,6 +176,7 @@ async function act(
   } catch (error) {
     await failed($, error)
   }
+  await landOnList($)
 }
 
 const markedIn = <T,>(rows: readonly T[], keyOf: (row: T) => string, now: Screen): T[] => {
@@ -236,11 +264,19 @@ export const register: Register = on => {
     const actions: Action[] = []
     const add = (hotkey: string, label: string, onPress: Action['onPress'], tone?: string) =>
       actions.push({ hotkey, label, onPress, ...(tone === undefined ? {} : { tone }) })
-    const mark = (pick: (item: Item) => boolean) => () =>
-      set($, live => ({
+    const mark = (pick: (item: Item) => boolean) => async () => {
+      await set($, live => ({
         marked: itemsOf(live).flatMap(item => (item.canMark && pick(item) ? [item.key] : [])),
         isConfirming: false,
       }))
+      // The rows stay, but the keys under them come and go.
+      if ((await read($, focus)).startsWith('do-')) await landOnList($)
+    }
+    /** For a change of which rows are listed, or in what order. */
+    const relist = (change: (live: Screen) => Partial<Screen>) => async () => {
+      await set($, change)
+      await landOnList($)
+    }
 
     if (now.isConfirming && picked.length > 0) {
       add('y', 'Yes, delete forever', () =>
@@ -249,7 +285,7 @@ export const register: Register = on => {
         ),
         DANGER,
       )
-      add('n', 'No, keep them', () => set($, { isConfirming: false }), INK)
+      add('n', 'No, keep them', relist(() => ({ isConfirming: false })), INK)
     } else {
       // Drawn while busy too: a key with no button would go to the prompt instead.
       if (picked.length > 0 && !isTrash) {
@@ -273,8 +309,15 @@ export const register: Register = on => {
             ),
           ACCENT,
         )
-        add('x', 'Delete forever', () =>
-          set($, live => (live.isBusy ? {} : { isConfirming: true })),
+        add(
+          'x',
+          'Delete forever',
+          async () => {
+            if ((await read($, screen)).isBusy) return
+            await set($, { isConfirming: true })
+            // Never left on "yes": one more Enter must not delete.
+            await land($, 'do-n')
+          },
           DANGER,
         )
       }
@@ -285,12 +328,16 @@ export const register: Register = on => {
         if (items.some(item => item.canMark && empty.has(item.key))) {
           add('e', 'Select empty', mark(item => empty.has(item.key)))
         }
-        add('s', now.sort === 'recent' ? 'By size' : 'By date', () =>
-          set($, live => ({ sort: live.sort === 'recent' ? 'size' : 'recent', first: 0 })),
+        add(
+          's',
+          now.sort === 'recent' ? 'By size' : 'By date',
+          relist(live => ({ sort: live.sort === 'recent' ? 'size' : 'recent', first: 0 })),
         )
-        add('g', now.scope === 'project' ? 'All projects' : 'This project', () =>
+        add(
+          'g',
+          now.scope === 'project' ? 'All projects' : 'This project',
           // Marks go with the scope: what is not on the list is never acted on.
-          set($, live => ({
+          relist(live => ({
             scope: live.scope === 'project' ? 'all' : 'project',
             first: 0,
             marked: [],
@@ -298,8 +345,10 @@ export const register: Register = on => {
           })),
         )
       }
-      add('t', isTrash ? 'Sessions' : now.trash.length === 0 ? 'Trash' : `Trash (${now.trash.length})`, () =>
-        set($, live => ({
+      add(
+        't',
+        isTrash ? 'Sessions' : now.trash.length === 0 ? 'Trash' : `Trash (${now.trash.length})`,
+        relist(live => ({
           mode: live.mode === 'trash' ? 'sessions' : 'trash',
           first: 0,
           marked: [],
@@ -321,8 +370,7 @@ export const register: Register = on => {
     const shown = items.slice(page * size, (page + 1) * size)
     const turn = (to: number) => async () => {
       await set($, { first: to * size })
-      const key = items.slice(to * size, (to + 1) * size).find(item => item.canMark)?.key
-      if (key !== undefined) await $.ui.focus({ requestId: PANE, key }).catch(() => undefined)
+      await landOnList($)
     }
     const toggle = (key: string) => () =>
       set($, live =>
@@ -347,6 +395,8 @@ export const register: Register = on => {
     const projectWidth = withProject ? Math.min(20, Math.floor(columns / 5)) : 0
     const withBar = columns >= 72
 
+    const keyOf = (item: Item): string => rowKey(now, item.key)
+
     const nameOf = (item: Item): string => {
       const mark = item.canMark ? (marked.has(item.key) ? '[x]' : '[ ]') : '-'
       const about = [item.project, formatSize(item.size), formatDate(item.at, today), item.tag]
@@ -355,7 +405,7 @@ export const register: Register = on => {
 
     const row = (item: Item) => {
       const isMarked = marked.has(item.key)
-      const isLit = lit === item.key
+      const isLit = lit === keyOf(item)
       const ink = isLit ? PAPER : INK
       const soft = isLit ? PAPER : quiet
       const glyph = item.canMark ? (isMarked ? '■' : '□') : '•'
@@ -450,7 +500,7 @@ export const register: Register = on => {
         {shown.map(item =>
           item.canMark ? (
             <Button
-              key={item.key}
+              key={keyOf(item)}
               label={nameOf(item)}
               onPress={toggle(item.key)}
               {...(item.key === first ? { autoFocus: true as const } : {})}
@@ -482,7 +532,12 @@ export const register: Register = on => {
           {main.length === 0 ? <Text color={INK}> </Text> : main.map(action => keycap(action))}
         </Box>
         <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
-          {others.map(action => keycap(action))}
+          {others.map(action =>
+            // With no row to land on, this is where the keyboard goes.
+            action.hotkey === 't' && first === undefined
+              ? keycap(action, rowKey(now, 'do-t'))
+              : keycap(action),
+          )}
         </Box>
         <Box paddingLeft={1}>
           <Text color={quiet} wrap="truncate-end">

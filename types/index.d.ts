@@ -37,6 +37,8 @@ export type Screen = {
   sort: 'recent' | 'size'
   /** Index of the first row on the page. */
   first: number
+  /** Counts the lists drawn since the panel opened: see `rowKey`. */
+  list: number
   sessions: SessionRow[]
   trash: TrashRow[]
   /** Session ids, or trash entries in trash mode. */
