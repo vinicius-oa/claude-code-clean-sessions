@@ -4,20 +4,15 @@ Pick old Claude Code sessions from a list with checkboxes and move them to a tra
 
 Claude Code keeps every conversation so that `/resume` can reopen it. The list grows fast, and `/resume` has no way to delete from it. This plugin adds `/clean-sessions`, a panel where you select the sessions you no longer need.
 
-```
- This project                          4 sessions · 9.9 MB
+![The session list, with three sessions selected and ready to move to the trash](docs/select.png)
 
- • Plan the release     this session    1.1 MB   Dec 19
- ■ Fix the cart total                   8.6 MB   Dec 17
- □ Add checkout tests                   293 KB   Dec 14
- ■ (empty)                                33 B   Dec 13
+See every project at once, largest sessions first:
 
- 2 selected · 8.6 MB
- [D] Move to trash
- C Clear  A Select all  E Select empty  S By size
- G All projects  T Trash
- ↑↓ move · Enter select · Esc close
-```
+![All projects, sorted by size, with a bar that compares the sizes](docs/all-projects.png)
+
+Changed your mind? Restore sessions from the trash, or delete them forever:
+
+![The trash, with buttons to restore or delete forever](docs/trash.png)
 
 ## Use it
 
