@@ -1,4 +1,4 @@
-import type { EngineInterface, FsEntry } from 'claude-code'
+import type { EngineInterface, FsEntry, FsStat } from 'claude-code'
 
 import type { Lock, SessionRow, TrashRow } from '../types'
 import { readFacts } from './transcript'
@@ -35,11 +35,32 @@ async function list($: Engine, path: string): Promise<FsEntry[]> {
   }
 }
 
-type Tree = { files: { path: string; size: number }[]; dirs: string[]; hasOther: boolean }
+/** What is at a path, whatever it leads to; nothing where the path is free. */
+async function look($: Engine, path: string): Promise<FsStat | undefined> {
+  try {
+    return await $.fs.stat(path)
+  } catch (error) {
+    if (isMissing(error)) return undefined
+    throw error
+  }
+}
 
-/** Every file beneath `root`, as paths under `base`, and the folders, deepest last. */
+type Tree = {
+  files: { path: string; size: number }[]
+  dirs: string[]
+  /** Links, by their own path. Nothing here follows one. */
+  links: string[]
+  /** Something that is not a file, a folder or a link, as a pipe is. */
+  hasOther: boolean
+}
+
+/** All there is beneath `root`, as paths under `base`, the folders deepest last. */
 async function walk($: Engine, base: string, root: string): Promise<Tree> {
-  const tree: Tree = { files: [], dirs: [], hasOther: false }
+  const tree: Tree = { files: [], dirs: [], links: [], hasOther: false }
+  // Listing a link lists what it points to, so the first folder is looked at too.
+  const top = await look($, `${base}/${root}`)
+  if (top?.isLink) tree.links.push(root)
+  if (top === undefined || top.isLink) return tree
   const queue = [root]
   while (queue.length > 0) {
     const dir = queue.shift() as string
@@ -47,7 +68,8 @@ async function walk($: Engine, base: string, root: string): Promise<Tree> {
     tree.dirs.push(dir)
     for (const entry of entries) {
       const path = `${dir}/${entry.name}`
-      if (entry.kind === 'dir') queue.push(path)
+      if (entry.isLink) tree.links.push(path)
+      else if (entry.kind === 'dir') queue.push(path)
       else {
         tree.files.push({ path, size: entry.size })
         if (entry.kind === 'other') tree.hasOther = true
@@ -105,6 +127,7 @@ async function sideTrees($: Engine, config: string, slug: string, id: string): P
   return {
     files: trees.flatMap(tree => tree.files),
     dirs: trees.flatMap(tree => tree.dirs),
+    links: trees.flatMap(tree => tree.links),
     hasOther: trees.some(tree => tree.hasOther),
   }
 }
@@ -176,6 +199,8 @@ type Manifest = {
   size: number
   /** Paths under the configuration folder, the transcript last. */
   files: string[]
+  /** Paths of the session's links, which stay where they are. None before 0.1.2. */
+  links: string[]
 }
 
 /** Only what this plugin moves: nothing outside these two places, no way up. */
@@ -190,8 +215,16 @@ const isOurs = (path: unknown, id: string): path is string => {
           (parts.length > 3 && parts[2] === id))
 }
 
+/** A link of the session's: where a file of its may be, or in place of one of its two folders. */
+const isOurLink = (path: unknown, id: string): path is string =>
+  typeof path === 'string' && isOurs(`${path}/x`, id)
+
 async function readManifest($: Engine, dir: string): Promise<Manifest> {
-  const raw = JSON.parse(await $.fs.read(`${dir}/${MANIFEST}`)) as Partial<Manifest>
+  return parseManifest(await $.fs.read(`${dir}/${MANIFEST}`))
+}
+
+function parseManifest(text: string): Manifest {
+  const raw = JSON.parse(text) as Partial<Manifest>
   const { version, id, files } = raw
   if (version !== 1 || typeof id !== 'string' || !SESSION_ID.test(id)) {
     throw new Error('its manifest is not one this version wrote')
@@ -199,10 +232,15 @@ async function readManifest($: Engine, dir: string): Promise<Manifest> {
   if (!Array.isArray(files) || files.length === 0 || !files.every(file => isOurs(file, id))) {
     throw new Error('its manifest names files outside the session')
   }
+  const links = raw.links ?? []
+  if (!Array.isArray(links) || !links.every(link => isOurLink(link, id))) {
+    throw new Error('its manifest names links outside the session')
+  }
   return {
     version,
     id,
     files,
+    links,
     title: String(raw.title ?? id),
     project: String(raw.project ?? ''),
     trashedAt: Number(raw.trashedAt) || 0,
@@ -244,7 +282,9 @@ async function trashSession($: Engine, config: string, row: SessionRow): Promise
     throw new Error('it was used after this list was read')
   }
   const side = await sideTrees($, config, row.slug, row.id)
-  if (side.hasOther) throw new Error('its folder holds a link, which cannot be moved safely')
+  if (side.hasOther) {
+    throw new Error('its folder holds something that is not a file, a folder or a link')
+  }
 
   const trashedAt = await $.clock.now()
   const entry = `${config}/${TRASH}/${trashedAt}-${row.id}`
@@ -257,6 +297,12 @@ async function trashSession($: Engine, config: string, row: SessionRow): Promise
     trashedAt,
     size: row.size,
     files,
+    // Claude Code moves plain files only, so links stay, and their folders with them.
+    links: side.links,
+  }
+  // What this would not read back could never be restored.
+  if (!files.every(file => isOurs(file, row.id)) || !side.links.every(link => isOurLink(link, row.id))) {
+    throw new Error('its folder holds a name that could not be restored')
   }
   // Written first: if the app dies half way, the entry still says what goes where.
   await $.fs.write(`${entry}/${MANIFEST}`, JSON.stringify(manifest, null, 2))
@@ -331,7 +377,8 @@ export async function restoreEntries($: Engine, rows: readonly TrashRow[]): Prom
     const here = new Set((await walk($, entry, 'files')).files.map(file => file.path))
     const back = files.filter(file => here.has(`files/${file}`))
     for (const file of back) {
-      if (await $.fs.exists(`${config}/${file}`)) {
+      // Not `exists`: it says no to a link that leads nowhere.
+      if (await look($, `${config}/${file}`)) {
         throw new Error('a file of that session is already in place')
       }
     }
@@ -340,10 +387,18 @@ export async function restoreEntries($: Engine, rows: readonly TrashRow[]): Prom
   })
 }
 
-async function deleteEntry($: Engine, entry: string): Promise<void> {
+/** Deletes an entry of the trash. `beforeLast` runs while its manifest is still there. */
+async function deleteEntry(
+  $: Engine,
+  entry: string,
+  beforeLast?: () => Promise<void>,
+): Promise<void> {
   const tree = await walk($, entry, 'files')
-  for (const file of tree.files) await $.fs.remove(`${entry}/${file.path}`)
+  for (const path of [...tree.files.map(file => file.path), ...tree.links]) {
+    await $.fs.remove(`${entry}/${path}`)
+  }
   await removeEmpty($, entry, tree.dirs)
+  await beforeLast?.()
   // Last, so that an entry cut short is still listed and can be deleted again.
   await $.fs.remove(`${entry}/${MANIFEST}`).catch(error => {
     if (!isMissing(error)) throw error
@@ -351,7 +406,46 @@ async function deleteEntry($: Engine, entry: string): Promise<void> {
   await $.fs.remove(entry)
 }
 
+/** Whether a session has a transcript in any project, or another entry in the trash. */
+async function isElsewhere($: Engine, config: string, id: string, entry: string): Promise<boolean> {
+  const entries = await list($, `${config}/${TRASH}`)
+  if (entries.some(({ name }) => name !== entry && name.endsWith(`-${id}`))) return true
+  const slugs = await list($, `${config}/projects`)
+  const found = await inBatches(slugs, 8, ({ name }) =>
+    look($, `${config}/projects/${name}/${id}.jsonl`),
+  )
+  return found.some(one => one !== undefined)
+}
+
+/** Removes the links a trashed session left in place: the links alone, never what they point to. */
+async function deleteLinks($: Engine, config: string, entry: string): Promise<void> {
+  const text = await $.fs.read(`${config}/${TRASH}/${entry}/${MANIFEST}`).catch(error => {
+    if (isMissing(error)) return ''
+    throw error
+  })
+  let manifest: Manifest
+  try {
+    manifest = parseManifest(text)
+  } catch {
+    return // not one to act on
+  }
+  const { id, files, links } = manifest
+  const slug = files.find(file => file.startsWith('projects/'))?.split('/')[1]
+  if (links.length === 0 || slug === undefined) return
+  // A copy of the session that is not being deleted needs them.
+  if (await isElsewhere($, config, id, entry)) return
+  // Only what is a link still: a file may have taken its place.
+  const side = await sideTrees($, config, slug, id)
+  const recorded = new Set(links)
+  for (const link of side.links) {
+    if (recorded.has(link)) await $.fs.remove(`${config}/${link}`)
+  }
+  await removeEmpty($, config, side.dirs)
+}
+
 export async function deleteEntries($: Engine, rows: readonly TrashRow[]): Promise<Outcome> {
-  const trash = `${await configDir($)}/${TRASH}`
-  return each(rows, row => deleteEntry($, `${trash}/${row.entry}`))
+  const config = await configDir($)
+  return each(rows, row =>
+    deleteEntry($, `${config}/${TRASH}/${row.entry}`, () => deleteLinks($, config, row.entry)),
+  )
 }

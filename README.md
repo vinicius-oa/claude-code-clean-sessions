@@ -34,6 +34,7 @@ In the desktop app and VS Code, click the rows and buttons instead.
 ## What it does to your files
 
 - **Moves, not deletes.** A session goes to `clean-sessions-trash` in your Claude Code folder (`~/.claude`, or `CLAUDE_CONFIG_DIR`), with its subagent files, saved tool results and file edit history. Restoring puts every file back where it was.
+- **Never follows links.** Symbolic links in a session's folder stay where they are while it is in the trash, so restoring finds them in place, and are removed when you delete it forever. What they point to is not touched.
 - **Frees disk space only when you delete forever.** That happens in the trash view and asks first. It cannot be undone. The trash is never emptied by itself.
 - **Leaves open sessions alone.** The session you are in, and any other that is open on this computer, cannot be selected. This is checked again at the moment of the move.
 - **Never touches** project memory, settings or your code.

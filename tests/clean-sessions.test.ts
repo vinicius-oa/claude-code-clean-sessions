@@ -249,16 +249,31 @@ describe('moving to the trash', () => {
     expect(await text()).toMatch(/EIO/)
   })
 
-  test('leaves a session whose folder holds a link', async ($, on) => {
+  test('leaves a session whose folder holds something that is no file, folder or link', async ($, on) => {
     const disk = usual()
-    disk.links.add(`${ROOT}/projects/-work-shop/${id(2)}/elsewhere`)
+    disk.others.add(`${ROOT}/projects/-work-shop/${id(2)}/pipe`)
     engine(on, disk)
     const { press, text } = await open($)
     const before = disk.paths()
     await press(id(2))
     await press('do-d')
     expect(disk.paths()).toEqual(before)
-    expect(await text()).toMatch(/holds a link/)
+    expect(await text()).toMatch(/not a file, a folder or a link/)
+  })
+
+  test('leaves a session whose transcript became a link', async ($, on) => {
+    const disk = usual()
+    engine(on, disk)
+    const { press, text } = await open($)
+    await press(id(3))
+    const own = `${ROOT}/projects/-work-shop/${id(3)}.jsonl`
+    disk.files.set('/elsewhere/real.jsonl', disk.files.get(own) as never)
+    disk.files.delete(own)
+    disk.links.set(own, '/elsewhere/real.jsonl')
+    await press('do-d')
+    expect(disk.links.get(own)).toBe('/elsewhere/real.jsonl')
+    expect(disk.paths('clean-sessions-trash')).toEqual([])
+    expect(await text()).toMatch(/not a plain file/)
   })
 })
 
@@ -373,6 +388,225 @@ describe('the trash', () => {
       expect(await text()).toMatch(/outside the session/)
     })
   }
+})
+
+describe('a session that holds links', () => {
+  const FOLDER = `projects/-work-shop/${id(2)}`
+  const OTHER = `projects/-work-shop/${id(3)}`
+  const ENTRY = `clean-sessions-trash/${NOW}-${id(2)}`
+
+  /** Links to a file and a folder of another session, to one that is gone, and in the edit history. */
+  const linked = () => {
+    const disk = usual()
+    disk.put(`${OTHER}/subagents/agent.jsonl`, 'of the other session')
+    disk.link(`${FOLDER}/subagents/file.jsonl`, `${ROOT}/${OTHER}/subagents/agent.jsonl`)
+    disk.link(`${FOLDER}/subagents/folder`, `${ROOT}/${OTHER}/subagents`)
+    disk.link(`${FOLDER}/subagents/dead.jsonl`, `${ROOT}/projects/-work-shop/${id(9)}/gone.jsonl`)
+    disk.link(`${FOLDER}/subagents/${id(2)}.jsonl`, '/elsewhere/named-as-the-session')
+    disk.put(`file-history/${id(2)}/old/${id(2)}.jsonl`, 'old words')
+    disk.link(`file-history/${id(2)}/v2`, `${ROOT}/file-history/${id(9)}/v2`)
+    return disk
+  }
+  const texts = (disk: Disk) => [...disk.files].map(([path, file]) => [path, file.text]).sort()
+
+  test('goes to the trash; its links stay, and what they point to is not touched', async ($, on) => {
+    const disk = linked()
+    const links = new Map(disk.links)
+    const others = texts(disk).filter(([path]) => !path?.includes(id(2)))
+    engine(on, disk)
+    const { press, text } = await open($)
+    await press(id(2))
+    await press('do-d')
+    expect(await text()).toMatch(/Moved to the trash: 1 session/)
+    expect(disk.paths('projects').some(path => path.includes(id(2)))).toBe(false)
+    expect(disk.paths('file-history')).toEqual([])
+    expect(disk.links).toEqual(links)
+    expect(texts(disk).filter(([path]) => !path?.includes(id(2)))).toEqual(others)
+    // A folder that holds no link does not stay behind.
+    expect(disk.dirs.has(`${ROOT}/${FOLDER}/tool-results`)).toBe(false)
+  })
+
+  test('comes back whole', async ($, on) => {
+    const disk = linked()
+    const links = new Map(disk.links)
+    const before = texts(disk)
+    engine(on, disk)
+    const { press } = await open($)
+    await press(id(2))
+    await press('do-d')
+    await press('do-t')
+    await press(`${NOW}-${id(2)}`)
+    await press('do-r')
+    expect(texts(disk)).toEqual(before)
+    expect(disk.links).toEqual(links)
+    expect(disk.paths('clean-sessions-trash')).toEqual([])
+  })
+
+  const deleteForever = async (press: (key: string) => Promise<unknown>) => {
+    await press('do-t')
+    await press(`${NOW}-${id(2)}`)
+    await press('do-x')
+    await press('do-y')
+  }
+
+  test('is deleted forever with its links, and never what they point to', async ($, on) => {
+    const disk = linked()
+    const others = texts(disk).filter(([path]) => !path?.includes(id(2)))
+    engine(on, disk)
+    const { press } = await open($)
+    await press(id(2))
+    await press('do-d')
+    await deleteForever(press)
+    expect(disk.links.size).toBe(0)
+    expect(texts(disk)).toEqual(others)
+    for (const dir of [FOLDER, `file-history/${id(2)}`, ENTRY]) {
+      expect(disk.dirs.has(`${ROOT}/${dir}`)).toBe(false)
+    }
+  })
+
+  test('is put back when a move fails half way, links and all', async ($, on) => {
+    const disk = linked()
+    const links = new Map(disk.links)
+    const before = texts(disk)
+    disk.failRenameOf = `-work-shop/${id(2)}.jsonl`
+    engine(on, disk)
+    const { press, text } = await open($)
+    await press(id(2))
+    await press('do-d')
+    expect(await text()).toMatch(/EIO/)
+    expect(texts(disk)).toEqual(before)
+    expect(disk.links).toEqual(links)
+  })
+
+  test('is never followed where its own folder is the link', async ($, on) => {
+    const disk = usual()
+    disk.put(`${OTHER}/tool-results/a.txt`, 'of the other session')
+    disk.link(`projects/-work-shop/${id(5)}`, `${ROOT}/${OTHER}`)
+    const others = texts(disk).filter(([path]) => !path?.includes(id(5)))
+    engine(on, disk)
+    const { press } = await open($)
+    await press(id(5))
+    await press('do-d')
+    expect(disk.paths(`clean-sessions-trash/${NOW}-${id(5)}/files`)).toHaveLength(1)
+    await press('do-t')
+    await press(`${NOW}-${id(5)}`)
+    await press('do-x')
+    await press('do-y')
+    expect(disk.links.size).toBe(0)
+    expect(texts(disk)).toEqual(others)
+  })
+
+  test('keeps the links of a session that is back in place when its old copy is deleted', async ($, on) => {
+    const disk = linked()
+    const links = new Map(disk.links)
+    engine(on, disk)
+    const { press } = await open($)
+    await press(id(2))
+    await press('do-d')
+    disk.put(`${FOLDER}.jsonl`, transcript('Back again'))
+    await deleteForever(press)
+    expect(disk.paths('clean-sessions-trash')).toEqual([])
+    expect(disk.links).toEqual(links)
+  })
+
+  for (const other of ['in the trash', 'in another project']) {
+    test(`keeps the links while another copy needs them, ${other}`, async ($, on) => {
+      const disk = linked()
+      const links = new Map(disk.links)
+      engine(on, disk)
+      const { press } = await open($)
+      await press(id(2))
+      await press('do-d')
+      if (other === 'in the trash') disk.put(`clean-sessions-trash/7-${id(2)}/manifest.json`, '{}')
+      else disk.put(`projects/-work-blog/${id(2)}.jsonl`, transcript('Moved'))
+      await deleteForever(press)
+      expect(disk.paths(ENTRY)).toEqual([])
+      expect(disk.links).toEqual(links)
+    })
+  }
+
+  test('stays in the trash, links and all, when it cannot be deleted whole', async ($, on) => {
+    const disk = linked()
+    const links = new Map(disk.links)
+    engine(on, disk)
+    const { press, text } = await open($)
+    await press(id(2))
+    await press('do-d')
+    disk.failRemoveOf = `-work-shop/${id(2)}.jsonl`
+    await deleteForever(press)
+    expect(await text()).toMatch(/EPERM/)
+    expect(disk.links).toEqual(links)
+    disk.failRemoveOf = undefined
+    disk.failReadOf = 'manifest.json'
+    await press('do-x')
+    await press('do-y')
+    expect(disk.links).toEqual(links)
+    expect(disk.paths(ENTRY)).toContain(`${ENTRY}/manifest.json`)
+  })
+
+  test('stays where it is when a name in it could not be restored', async ($, on) => {
+    const disk = usual()
+    disk.link(`${FOLDER}/a\\b`, '/elsewhere')
+    const before = texts(disk)
+    engine(on, disk)
+    const { press, text } = await open($)
+    await press(id(2))
+    await press('do-d')
+    expect(texts(disk)).toEqual(before)
+    expect(await text()).toMatch(/could not be restored/)
+  })
+
+  test('removes no file that took the place of a link, nor a link it did not record', async ($, on) => {
+    const disk = linked()
+    engine(on, disk)
+    const { press } = await open($)
+    await press(id(2))
+    await press('do-d')
+    disk.links.delete(`${ROOT}/${FOLDER}/subagents/dead.jsonl`)
+    disk.put(`${FOLDER}/subagents/dead.jsonl`, 'a real one')
+    disk.link(`${FOLDER}/subagents/new.jsonl`, '/elsewhere/new')
+    await deleteForever(press)
+    expect(disk.paths(FOLDER)).toEqual([`${FOLDER}/subagents/dead.jsonl`])
+    expect([...disk.links.keys()]).toEqual([`${ROOT}/${FOLDER}/subagents/new.jsonl`])
+  })
+
+  test('is not restored over a dead link that took a file\'s place', async ($, on) => {
+    const disk = usual()
+    engine(on, disk)
+    const { press, text } = await open($)
+    await press(id(3))
+    await press('do-d')
+    const own = `projects/-work-shop/${id(3)}.jsonl`
+    disk.link(own, '/elsewhere/gone')
+    const before = texts(disk)
+    await press('do-t')
+    await press(`${NOW}-${id(3)}`)
+    await press('do-r')
+    expect(texts(disk)).toEqual(before)
+    expect(disk.links.get(`${ROOT}/${own}`)).toBe('/elsewhere/gone')
+    expect(await text()).toMatch(/already in place/)
+  })
+
+  test('refuses a manifest that names a link outside the session', async ($, on) => {
+    const disk = usual()
+    const own = `projects/-work-shop/${id(8)}.jsonl`
+    const entry = `clean-sessions-trash/5-${id(8)}`
+    disk.link('settings.json', '/dotfiles/settings.json')
+    disk.put(
+      `${entry}/manifest.json`,
+      JSON.stringify({ version: 1, id: id(8), files: [own], links: ['settings.json'] }),
+    )
+    disk.put(`${entry}/files/${own}`, transcript('Old'))
+    engine(on, disk)
+    const { press, ui } = await open($)
+    await press('do-t')
+    expect((await findKey(ui, `5-${id(8)}`))?.props.label).toMatch(/cannot be restored/)
+    await press(`5-${id(8)}`)
+    await press('do-x')
+    await press('do-y')
+    expect(disk.paths('clean-sessions-trash')).toEqual([])
+    expect(disk.links.size).toBe(1)
+  })
 })
 
 test('says so where there is no window to draw in', async ($, on) => {
