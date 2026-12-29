@@ -15,15 +15,39 @@ const fail = (op: string, code = 'ENOENT') => ({ deny: `${op} failed: ${code}` }
 /** A disk in memory that answers `$.fs` as the engine does, folders included. */
 export class Disk {
   files = new Map<string, File>()
-  links = new Set<string>()
+  /** Each link, by its own path, and the absolute path it points to. */
+  links = new Map<string, string>()
+  /** Neither a file, a folder nor a link: a pipe, a socket. */
+  others = new Set<string>()
   dirs = new Set<string>()
   /** A path whose move fails, to play a disk that gives up half way. */
   failRenameOf: string | undefined
+  /** Paths whose removal, or whose reading, fails. */
+  failRemoveOf: string | undefined
+  failReadOf: string | undefined
 
   put(path: string, text: string, mtimeMs = NOW - DAY): void {
     const full = `${ROOT}/${path}`
     this.files.set(full, { text, mtimeMs })
     this.addDirs(full)
+  }
+
+  link(path: string, target: string): void {
+    const full = `${ROOT}/${path}`
+    this.links.set(full, target)
+    this.addDirs(full)
+  }
+
+  /** Where a path lands, every link on the way followed; its last part too, unless told not to. */
+  real(path: string, followsLast = true): string {
+    const parts = path.split('/').slice(1)
+    let at = ''
+    parts.forEach((part, n) => {
+      at = `${at}/${part}`
+      const target = this.links.get(at)
+      if (target !== undefined && (followsLast || n < parts.length - 1)) at = this.real(target)
+    })
+    return at
   }
 
   addDirs(full: string): void {
@@ -39,7 +63,7 @@ export class Disk {
 
   children(dir: string): string[] {
     const names = new Set<string>()
-    for (const path of [...this.files.keys(), ...this.dirs, ...this.links]) {
+    for (const path of [...this.files.keys(), ...this.dirs, ...this.links.keys(), ...this.others]) {
       if (path.startsWith(`${dir}/`)) names.add(path.slice(dir.length + 1).split('/')[0] as string)
     }
     return [...names]
@@ -47,15 +71,16 @@ export class Disk {
 
   mount(on: On): void {
     on('fs.list', (_, e) => {
-      if (!this.dirs.has(e.path)) return fail('fs.list')
+      const dir = this.real(e.path)
+      if (!this.dirs.has(dir)) return fail('fs.list')
       return {
-        value: this.children(e.path).map(name => {
-          const path = `${e.path}/${name}`
+        value: this.children(dir).map(name => {
+          const path = `${dir}/${name}`
           const file = this.files.get(path)
           const isLink = this.links.has(path)
           return {
             name,
-            kind: isLink ? ('other' as const) : file ? ('file' as const) : ('dir' as const),
+            kind: isLink || this.others.has(path) ? ('other' as const) : file ? ('file' as const) : ('dir' as const),
             size: file?.text.length ?? 0,
             mtimeMs: file?.mtimeMs ?? 0,
             isLink,
@@ -64,17 +89,27 @@ export class Disk {
       }
     })
     on('fs.read', (_, e) => {
-      const file = this.files.get(e.path)
+      if (this.failReadOf !== undefined && e.path.endsWith(this.failReadOf)) return fail('fs.read', 'EIO')
+      const file = this.files.get(this.real(e.path))
       if (file === undefined) return fail('fs.read')
       const from = e.offset ?? 0
       return { value: file.text.slice(from, e.length === undefined ? undefined : from + e.length) }
     })
     on('fs.stat', (_, e) => {
-      const file = this.files.get(e.path)
-      if (file === undefined) return fail('fs.stat')
-      return { value: { kind: 'file' as const, size: file.text.length, mtimeMs: file.mtimeMs, isLink: false } }
+      // Tells of what a link leads to, and of the link itself where that is gone.
+      const isLink = this.links.has(this.real(e.path, false))
+      const at = this.real(e.path)
+      const file = this.files.get(at)
+      const isDir = this.dirs.has(at)
+      if (!isLink && !file && !isDir && !this.others.has(at)) return fail('fs.stat')
+      const kind = file ? ('file' as const) : isDir ? ('dir' as const) : ('other' as const)
+      return { value: { kind, size: file?.text.length ?? 0, mtimeMs: file?.mtimeMs ?? 0, isLink } }
     })
-    on('fs.exists', (_, e) => ({ value: this.files.has(e.path) || this.dirs.has(e.path) }))
+    // False for a link that leads nowhere, though its name is taken.
+    on('fs.exists', (_, e) => {
+      const at = this.real(e.path)
+      return { value: this.files.has(at) || this.dirs.has(at) || this.others.has(at) }
+    })
     on('fs.write', (_, e) => {
       this.files.set(e.path, { text: e.text, mtimeMs: NOW })
       this.addDirs(e.path)
@@ -84,18 +119,26 @@ export class Disk {
       if (this.failRenameOf !== undefined && e.from.endsWith(this.failRenameOf)) {
         return fail('fs.rename', 'EIO')
       }
-      const file = this.files.get(e.from)
+      const from = this.real(e.from, false)
+      const to = this.real(e.to, false)
+      if (this.links.has(from)) return { deny: `fs.rename: ${from} refused: it takes a regular file` }
+      if (this.links.has(to)) return { deny: `fs.rename: ${from} refused: it replaces a file, not a link or a directory` }
+      const file = this.files.get(from)
       if (file === undefined) return fail('fs.rename')
-      this.files.delete(e.from)
-      this.files.set(e.to, file)
-      this.addDirs(e.to)
+      this.files.delete(from)
+      this.files.set(to, file)
+      this.addDirs(to)
       return { value: undefined }
     })
     on('fs.remove', (_, e) => {
-      if (this.files.delete(e.path)) return { value: undefined }
-      if (!this.dirs.has(e.path)) return fail('fs.remove')
-      if (this.children(e.path).length > 0) return fail('fs.remove', 'ENOTEMPTY')
-      this.dirs.delete(e.path)
+      const path = this.real(e.path, false)
+      if (this.failRemoveOf !== undefined && path.endsWith(this.failRemoveOf)) return fail('fs.remove', 'EPERM')
+      if (this.links.delete(path) || this.others.delete(path) || this.files.delete(path)) {
+        return { value: undefined }
+      }
+      if (!this.dirs.has(path)) return fail('fs.remove')
+      if (this.children(path).length > 0) return fail('fs.remove', 'ENOTEMPTY')
+      this.dirs.delete(path)
       return { value: undefined }
     })
   }
